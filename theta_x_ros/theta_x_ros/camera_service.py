@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 from threading import RLock
-import time
 
 from geometry_msgs.msg import PoseStamped, TransformStamped
 import rclpy
@@ -101,7 +100,8 @@ class CameraService:
         ):
             self.create_service(service_type, name, self.callback(action, operation, reply),
                                 callback_group=self.commands)
-        self.get_logger().info(f"system clock synchronized={self.capture_clock.sample().synchronized}")
+        synchronized = self.capture_clock.sample().synchronized
+        self.get_logger().info(f"system clock synchronized={synchronized}")
 
     def publish_mount(self):
         transform = TransformStamped()
@@ -255,7 +255,8 @@ class CameraService:
                 if metadata:
                     if metadata.data["profile"] == "5.7K30":
                         self.log_pose(metadata, sample, "sample")
-                    known = metadata.data["clock"]["generation"] + len(metadata.data["clock_discontinuities"])
+                    jumps = metadata.data["clock_discontinuities"]
+                    known = metadata.data["clock"]["generation"] + len(jumps)
                     if sample.generation > known:
                         metadata.checkpoint(sample)
             if not self.arb.lock.acquire(blocking=False):

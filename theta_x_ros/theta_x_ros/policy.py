@@ -97,7 +97,8 @@ class Arbitration:
 
     def renew(self, request, kind, duration):
         hold = self.owned(request, kind)
-        if hold.expiry is None or not math.isfinite(duration) or not 0 < duration <= MAX_LEASE_SECONDS:
+        if (hold.expiry is None or not math.isfinite(duration)
+                or not 0 < duration <= MAX_LEASE_SECONDS):
             raise Refused("lease duration must be within 60 seconds")
         hold.expiry = self.monotonic() + duration
         self.log(request, "renewal", f"{kind} renewed")

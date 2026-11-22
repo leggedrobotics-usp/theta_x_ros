@@ -18,6 +18,7 @@ def write_json(path, data):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
         try:
+            os.fchmod(stream.fileno(), 0o640)
             json.dump(data, stream, allow_nan=False, sort_keys=True)
             stream.write("\n")
             stream.flush()
@@ -72,7 +73,8 @@ class Sessions:
         except ValueError:
             directory = self.directory("")
             if outcome == "request":
-                append_json(directory / "requests.jsonl", self._entry(request, "refusal", "invalid session ID"))
+                row = self._entry(request, "refusal", "invalid session ID")
+                append_json(directory / "requests.jsonl", row)
                 raise
         append_json(directory / "requests.jsonl", self._entry(request, outcome, reason))
 
@@ -85,7 +87,8 @@ class Sessions:
         }
 
     def file(self, session, extension):
-        return self.directory(session) / f"{self.camera}_{self.wall_ns()}_{uuid4().hex}.{extension}"
+        name = f"{self.camera}_{self.wall_ns()}_{uuid4().hex}.{extension}"
+        return self.directory(session) / name
 
 
 @dataclass(frozen=True)
@@ -196,4 +199,6 @@ def mounting_transform(parent, child, xyz, xyzw):
     if (len(xyz) != 3 or len(xyzw) != 4 or not all(map(math.isfinite, (*xyz, *xyzw)))
             or not math.isclose(sum(value * value for value in xyzw), 1, abs_tol=1e-6)):
         raise ValueError("mount requires finite XYZ and a unit XYZW quaternion")
-    return {"parent": parent, "child": child, "translation": list(xyz), "rotation": list(xyzw)}
+    return {"parent": parent, "child": child,
+            "translation": [float(value) for value in xyz],
+            "rotation": [float(value) for value in xyzw]}

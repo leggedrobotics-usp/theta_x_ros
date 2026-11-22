@@ -18,7 +18,12 @@ if [[ "${JETSON_CHECK:-1}" == 1 ]]; then
         echo 'Set LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu before opening a camera' >&2
         exit 1
     }
-    [[ "${NVIDIA_VISIBLE_DEVICES:-}" == all ]] || { echo 'Set NVIDIA_VISIBLE_DEVICES=all' >&2; exit 1; }
+    # L4T CSV injection can rewrite the configured value from all to void.
+    # The plugin checks below verify that the runtime actually supplied the libraries.
+    case "${NVIDIA_VISIBLE_DEVICES:-}" in
+        all|void) ;;
+        *) echo 'Set NVIDIA_VISIBLE_DEVICES=all on the container' >&2; exit 1 ;;
+    esac
     for element in nvv4l2decoder nvjpegenc; do
         gst-inspect-1.0 "$element" >/dev/null
         printf '%s loads\n' "$element"
@@ -44,6 +49,8 @@ path = Path("/run/camera-start.tmp")
 path.write_text(json.dumps(record) + "\n")
 path.replace("/run/camera-start.json")
 PY
+# Session directories inherit the configured host group.
+umask 0002
 source /opt/ros/humble/setup.bash
 source /opt/camera_ws/install/local_setup.bash
 exec "$@"
