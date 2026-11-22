@@ -1,0 +1,49 @@
+#!/bin/bash
+set -eo pipefail
+rm -f /run/camera-start.json
+: "${CAMERA_IMAGE:?Set CAMERA_IMAGE to the configured image reference}"
+: "${FASTRTPS_DEFAULT_PROFILES_FILE:?Set the Fast DDS profile path}"
+[[ -r "$FASTRTPS_DEFAULT_PROFILES_FILE" ]] || { echo 'Fast DDS profile is unreadable' >&2; exit 1; }
+cmp -s "$FASTRTPS_DEFAULT_PROFILES_FILE" /opt/camera/dds/loopback.xml || {
+    echo 'Stage 1 requires the checked loopback Fast DDS profile' >&2
+    exit 1
+}
+[[ "${RMW_IMPLEMENTATION:-}" == rmw_fastrtps_cpp ]] || {
+    echo 'Stage 1 requires rmw_fastrtps_cpp' >&2
+    exit 1
+}
+[[ "${ROS_DOMAIN_ID:-}" == 93 ]] || { echo 'Stage 1 requires ROS_DOMAIN_ID=93' >&2; exit 1; }
+if [[ "${JETSON_CHECK:-1}" == 1 ]]; then
+    [[ "${LD_LIBRARY_PATH:-}" == /usr/lib/aarch64-linux-gnu ]] || {
+        echo 'Set LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu before opening a camera' >&2
+        exit 1
+    }
+    [[ "${NVIDIA_VISIBLE_DEVICES:-}" == all ]] || { echo 'Set NVIDIA_VISIBLE_DEVICES=all' >&2; exit 1; }
+    for element in nvv4l2decoder nvjpegenc; do
+        gst-inspect-1.0 "$element" >/dev/null
+        printf '%s loads\n' "$element"
+    done
+fi
+python3 - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+
+profile = Path(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+record = {
+    "image": os.environ["CAMERA_IMAGE"],
+    "profile_path": str(profile),
+    "profile_sha256": hashlib.sha256(profile.read_bytes()).hexdigest(),
+    "domain": int(os.environ["ROS_DOMAIN_ID"]),
+    "ipc": os.readlink("/proc/self/ns/ipc"),
+    "jetson_elements": ["nvv4l2decoder", "nvjpegenc"] if os.environ.get("JETSON_CHECK", "1") == "1" else [],
+}
+print(json.dumps(record), flush=True)
+path = Path("/run/camera-start.tmp")
+path.write_text(json.dumps(record) + "\n")
+path.replace("/run/camera-start.json")
+PY
+source /opt/ros/humble/setup.bash
+source /opt/camera_ws/install/local_setup.bash
+exec "$@"

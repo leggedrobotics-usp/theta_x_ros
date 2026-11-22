@@ -1,0 +1,6 @@
+string origin
+string session_id
+---
+bool success
+string reason
+string directory

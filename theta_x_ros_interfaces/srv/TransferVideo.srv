@@ -1,0 +1,8 @@
+string origin
+string session_id
+string metadata_file
+bool idle_confirmed
+---
+bool success
+string reason
+string file

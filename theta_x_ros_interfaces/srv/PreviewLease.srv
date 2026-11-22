@@ -1,0 +1,8 @@
+string origin
+string session_id
+string holder
+string action
+---
+bool granted
+float64 expires_at_monotonic
+string reason

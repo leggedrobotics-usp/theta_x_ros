@@ -1,0 +1,6 @@
+string origin
+string session_id
+---
+bool success
+string reason
+sensor_msgs/Image image
