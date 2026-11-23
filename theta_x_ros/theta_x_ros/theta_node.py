@@ -20,11 +20,19 @@ from .camera_service import CameraService, image_message, safe_file, spin_camera
 from .linux_support import device_lock, kernel_clock
 from .live import Live
 from .policy import Refused, Request
-from .ptp import Ptp
+from .ptp import PowerSavingRefused, Ptp
 from .session import write_json
 
 
 TOPIC = "/theta/image_4k/compressed"
+UNAVAILABLE_PTP_STATUS = {
+    "mode": "unavailable",
+    "capture_state": "unavailable",
+    "battery_percent": -1,
+    "recording_seconds_left": -1,
+    "sleep_delay_seconds": -1,
+    "auto_power_off_delay_seconds": -1,
+}
 
 
 def decode(payload):
@@ -47,7 +55,9 @@ class ThetaCamera(CameraService, Node):
                  clock_source=kernel_clock, **kwargs):
         super().__init__("theta_camera", namespace="theta", **kwargs)
         self.ptp = ptp if ptp is not None else Ptp(
-            still_timeout=float(os.environ.get("THETA_STILL_TIMEOUT", "10")))
+            still_timeout=float(os.environ.get("THETA_STILL_TIMEOUT", "35")))
+        self.ptp.report_power_settings = self.record_power_settings
+        self.ptp.check_power_saving()
         self.live = live_factory(self.publish_h264, self.get_logger().error)
         self.auto_bag = None
         self.live_bag = None
@@ -55,8 +65,7 @@ class ThetaCamera(CameraService, Node):
         self.video_activity = None
         self.video_previous_mode = None
         self.resume_live = False
-        self.cached_status = {"mode": "unavailable", "capture_state": "unavailable",
-                              "battery_percent": -1, "recording_seconds_left": -1}
+        self.cached_status = {**UNAVAILABLE_PTP_STATUS, **self.ptp.power_settings}
         self.last_header = None
         self.frame_pub = self.create_publisher(CompressedImage, TOPIC, qos_profile_sensor_data)
         self.init_service("theta", "theta_link", (msg, srv), clock_source=clock_source,
@@ -98,16 +107,34 @@ class ThetaCamera(CameraService, Node):
         self.last_header = image.header
         self.frame_pub.publish(image)
 
+    def record_power_settings(self, device, settings):
+        power_record = {
+            **settings, "power_saving_usb": f"05ca:{device.product} {device.port}",
+        }
+        path = os.environ.get("THETA_START_RECORD")
+        if path:
+            record_path = Path(path)
+            record = json.loads(record_path.read_text())
+            write_json(record_path, {**record, **power_record})
+        self.get_logger().info(json.dumps(power_record, sort_keys=True))
+
     def poll_usb(self):
-        if not self.arb.lock.acquire(blocking=False):
+        if not self.ptp.io_lock.acquire(blocking=False):
             return
         try:
+            # Skip a pending camera command. The PTP lock still serializes USB
+            # traffic if a command arrives while this snapshot is in progress.
+            if not self.arb.lock.acquire(blocking=False):
+                return
+            self.arb.lock.release()
             self.cached_status = self.ptp.status()
         except (RuntimeError, ValueError, OSError) as exc:
-            self.cached_status["mode"] = "unavailable"
+            self.cached_status = UNAVAILABLE_PTP_STATUS.copy()
+            if isinstance(exc, PowerSavingRefused):
+                self.cached_status.update(exc.settings)
             self.get_logger().warning(str(exc), throttle_duration_sec=5.0)
         finally:
-            self.arb.lock.release()
+            self.ptp.io_lock.release()
 
     def device_status(self):
         return {**self.cached_status, "stream_available": self.live.ready}
@@ -132,6 +159,7 @@ class ThetaCamera(CameraService, Node):
                                    5, "THETA did not restore sleep mode")
             log(f"read back mode {actual}")
         self.cached_status["mode"] = actual
+        self.cached_status.update(self.ptp.power_settings)
         return actual
 
     def open_live(self, request, automatic):
@@ -225,6 +253,8 @@ class ThetaCamera(CameraService, Node):
                 self.close_live(request, previous)
 
     def record_start(self, request, message):
+        if request.origin not in {"operator", "mission"}:
+            raise Refused("recording can be started only by operator and mission origins")
         self.arb.require(request, {"recording", "preview"}, preempt={"preview"})
         profile = message.profile or "5.7K30"
         if profile not in {"5.7K30", "live4k"}:
@@ -280,12 +310,12 @@ class ThetaCamera(CameraService, Node):
             self.video_before = None
             self.video_activity.close()
             self.video_activity = None
-            self.arb.end("recording", "stop", "internal video file confirmed")
+            self.arb.end("recording", "stop", f"internal video file confirmed after stop by {request.origin}")
             self.change_mode(request, "photo")
         else:
             bag, self.live_bag = self.live_bag, None
             self.live.stop()
-            self.arb.end("recording", "stop", "live recording stopped")
+            self.arb.end("recording", "stop", f"live recording stopped by {request.origin}")
             try:
                 self.stop_live_bag(bag)
             finally:
@@ -354,5 +384,5 @@ def main(args=None):
     try:
         with device_lock("theta"):
             spin_camera(ThetaCamera, args)
-    except Refused as exc:
+    except (Refused, PowerSavingRefused) as exc:
         raise SystemExit(str(exc)) from exc

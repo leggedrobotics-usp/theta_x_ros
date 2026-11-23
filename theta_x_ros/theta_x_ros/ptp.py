@@ -1,16 +1,30 @@
 """THETA X PTP operations and USB re-enumeration."""
 
 from dataclasses import dataclass
+import errno
 import hashlib
 from pathlib import Path
 import re
 import subprocess
 import struct
+from threading import RLock
 import time
 
 
 MODE = {"photo": 1, "video": 32770, "live": 32773}
 CAPTURE = {0: "standby", 1: "recording", 2: "self-timer", 3: "bracket", 4: "saving video"}
+# Ricoh's USB API specifies 0 for OFF, while the THETA Web API uses 65535.
+# https://docs-theta-api.ricoh360.com/usb-api/property/sleep_delay.html
+# https://github.com/ricohapi/theta-api-specs/blob/main/theta-web-api-v2.1/options/sleep_delay.md
+SLEEP_OFF = frozenset({0, 65535})
+
+
+class PowerSavingRefused(RuntimeError):
+    def __init__(self, settings):
+        self.settings = settings
+        sleep_delay = settings["sleep_delay_seconds"]
+        super().__init__(
+            f"THETA SleepDelay (0xD803) read back {sleep_delay}, expected OFF (0 or 65535)")
 
 
 @dataclass(frozen=True)
@@ -36,8 +50,10 @@ def theta_usb(sysfs=Path("/sys/bus/usb/devices")):
                 devices.append(UsbDevice(
                     product, int((entry / "busnum").read_text()), int((entry / "devnum").read_text()),
                     float((entry / "speed").read_text())))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
+        except OSError as exc:
+            # A sysfs attribute can disappear while USB is re-enumerating.
+            if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ENODEV}:
+                raise
     if len(devices) > 1:
         raise RuntimeError("multiple THETA X USB devices found")
     return devices[0] if devices else None
@@ -82,23 +98,28 @@ def digest(path):
 
 class Ptp:
     def __init__(self, usb=theta_usb, run=subprocess.run, monotonic=time.monotonic,
-                 sleep=time.sleep, still_timeout=10, transfer_timeout=1800):
+                 sleep=time.sleep, still_timeout=35, transfer_timeout=1800):
         self.usb, self.run, self.monotonic, self.sleep = usb, run, monotonic, sleep
         self.still_timeout = still_timeout
         self.transfer_timeout = transfer_timeout
+        self.io_lock = RLock()
+        self.report_power_settings = None
+        self.power_device = None
+        self.power_settings = {}
 
     def execute(self, *args, timeout=5, allow_disconnect=False):
-        device = self.usb()
-        if device is None:
-            raise RuntimeError("THETA X USB device not found")
-        try:
-            result = self.run(["gphoto2", "--port", device.port, *args],
-                              capture_output=True, text=True, timeout=timeout, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"THETA gphoto2 {args[0]} timed out") from exc
-        if result.returncode and (not allow_disconnect or self.usb() == device):
-            raise RuntimeError(f"THETA gphoto2 {args[0]}: {result.stderr.strip()}")
-        return result.stdout
+        with self.io_lock:
+            device = self.usb()
+            if device is None:
+                raise RuntimeError("THETA X USB device not found")
+            try:
+                result = self.run(["gphoto2", "--port", device.port, *args],
+                                  capture_output=True, text=True, timeout=timeout, check=False)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"THETA gphoto2 {args[0]} timed out") from exc
+            if result.returncode and (not allow_disconnect or self.usb() == device):
+                raise RuntimeError(f"THETA gphoto2 {args[0]}: {result.stderr.strip()}")
+            return result.stdout
 
     def get(self, path):
         text = self.execute("--get-config", "/main/" + path)
@@ -115,6 +136,8 @@ class Ptp:
         while True:
             try:
                 result = predicate()
+            except PowerSavingRefused:
+                raise
             except RuntimeError:
                 result = None
             if result:
@@ -127,11 +150,41 @@ class Ptp:
         device = self.usb()
         return device is not None and device.product == product
 
-    def mode(self):
-        if self.product_is("2717"):
-            return "live"
-        if not self.product_is("0373"):
+    def check_power_saving(self):
+        """Apply and verify the sleep policy once per USB enumeration."""
+        device = self.usb()
+        if device is None:
+            self.power_device = None
+            self.power_settings = {}
             raise RuntimeError("THETA X USB device not found")
+        if device != self.power_device:
+            self.configure_power_saving(device)
+        if self.power_settings["sleep_delay_seconds"] not in SLEEP_OFF:
+            raise PowerSavingRefused(self.power_settings)
+        return device
+
+    def configure_power_saving(self, device):
+        self.power_device = None
+        self.power_settings = {}
+        try:
+            self.set("other/d803", 0)
+            settings = {
+                "sleep_delay_seconds": int(self.get("other/d803"), 10),
+                "auto_power_off_delay_seconds": int(self.get("other/d81b"), 10),
+            }
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"THETA power-saving check failed: {exc}") from exc
+        if self.usb() != device:
+            raise RuntimeError("THETA re-enumerated during the power-saving check")
+        if self.report_power_settings is not None:
+            self.report_power_settings(device, settings)
+        self.power_settings = settings
+        self.power_device = device
+
+    def mode(self):
+        device = self.check_power_saving()
+        if device.product == "2717":
+            return "live"
         mode = int(self.get("other/5013"), 10)
         return next((name for name, value in MODE.items() if mode == value),
                     "asleep" if mode == 0 else f"unknown ({mode})")
@@ -142,24 +195,34 @@ class Ptp:
                 self.set(path, value)
             except RuntimeError as exc:
                 log(str(exc))
-        self.wait(lambda: self.mode() not in {"asleep"},
+        self.wait(lambda: self.get("other/5013") not in {"", "0"},
                   5, "THETA did not wake")
 
     def change(self, target, log):
         current = self.mode()
         log(f"observed mode {current}; requested {target}")
-        if current == target:
-            return current
-        if current == "asleep":
-            self.wake(log)
-        if current != "live" and int(self.get("other/d808"), 10) == 1:
-            raise RuntimeError("camera reports internal recording")
-        self.set("other/5013", MODE[target], allow_disconnect="live" in {current, target})
-        if current == "live":
-            self.wait(lambda: self.product_is("0373"), 10, "THETA did not return to PTP")
-            self.sleep(1)
-        actual = self.wait(lambda: target if self.mode() == target else None,
-                           10, f"THETA did not reach {target} mode")
+        if current != target:
+            leaving_uvc = self.product_is("2717")
+            if leaving_uvc:
+                self.wake(log)
+                ptp_mode = self.get("other/5013")
+                log(f"live USB PTP mode read back {ptp_mode}")
+                if ptp_mode == "1" and self.product_is("2717"):
+                    raise RuntimeError(
+                        "THETA is still USB live but reports photo mode; restart the camera")
+            elif current == "asleep":
+                self.wake(log)
+            if current != "live" and int(self.get("other/d808"), 10) == 1:
+                raise RuntimeError("camera reports internal recording")
+            self.set("other/5013", MODE[target], allow_disconnect="live" in {current, target})
+            if leaving_uvc:
+                self.wait(lambda: self.product_is("0373"), 10, "THETA did not return to PTP")
+                self.wait(self.check_power_saving, 5, "THETA PTP did not become ready")
+                self.wake(log)
+        # The PTP mode property can change before the UVC device appears.
+        product = "2717" if target == "live" else "0373"
+        actual = self.wait(lambda: target if self.product_is(product) and self.mode() == target else None,
+                           10, f"THETA did not reach {target} mode (expected USB 05ca:{product})")
         log(f"read back mode {actual}")
         return actual
 
@@ -177,6 +240,7 @@ class Ptp:
             "mode": mode, "capture_state": CAPTURE.get(state, "unavailable"),
             "recording_seconds_left": integer("other/d80a") if mode == "video" else -1,
             "battery_percent": integer("status/batterylevel") if mode != "live" else -1,
+            **self.power_settings,
         }
 
     def still(self, path, profile, log):

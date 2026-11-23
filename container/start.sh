@@ -53,4 +53,5 @@ PY
 umask 0002
 source /opt/ros/humble/setup.bash
 source /opt/camera_ws/install/local_setup.bash
+export THETA_START_RECORD=/run/camera-start.json
 exec "$@"

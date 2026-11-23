@@ -108,6 +108,8 @@ class Arbitration:
         hold = self.holds.get(kind)
         if hold is None:
             raise Refused(f"no active {kind}")
+        if kind == "recording" and request.origin == "operator":
+            return hold
         if kind == "preview":
             matches = request.holder and request.holder == hold.request.holder
         else:

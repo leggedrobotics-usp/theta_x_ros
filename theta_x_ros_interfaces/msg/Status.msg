@@ -8,3 +8,5 @@ string preview_end_reason
 string capture_state
 int32 battery_percent
 int32 recording_seconds_left
+int32 sleep_delay_seconds
+int32 auto_power_off_delay_seconds
