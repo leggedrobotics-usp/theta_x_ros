@@ -15,7 +15,9 @@ cmp -s "$FASTRTPS_DEFAULT_PROFILES_FILE" /opt/camera/dds/loopback.xml || {
 [[ "${ROS_DOMAIN_ID:-}" == 93 ]] || { echo 'Stage 1 requires ROS_DOMAIN_ID=93' >&2; exit 1; }
 case "${JETSON_CHECK:-1}" in
     0)
-        [[ "${CAMERA_TEST_MODE:-0}" == 1 ]] || {
+        # The managed MCAP recorder has no camera or Jetson device access.
+        [[ "${CAMERA_TEST_MODE:-0}" == 1 ||
+            ( "$#" == 1 && "$1" == /opt/camera_ws/install/lib/theta_x_ros/camera_mcap_recorder ) ]] || {
             echo 'JETSON_CHECK=0 is test-only (requires CAMERA_TEST_MODE=1)' >&2
             exit 1
         }
