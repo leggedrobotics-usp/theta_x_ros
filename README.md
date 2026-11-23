@@ -30,12 +30,12 @@ At startup and after USB re-enumeration, the service sets PTP SleepDelay to zero
 ## Calls and files
 
 - `/theta/capture` takes a still. An empty profile selects an 11K JPEG. An explicit profile is `WIDTHxHEIGHT` and must be supported by the camera. The reply gives a path relative to the session. The PTP capture and download timeout defaults to 35 seconds. Set `THETA_STILL_TIMEOUT` in the service environment to override it.
-- `/theta/record/start` accepts operator and mission requests and starts internal recording by default. Set `THETA_VIDEO_PROPERTY` and `THETA_VIDEO_VALUE` to the gphoto2 configuration path (relative to `/main/`) and value that your camera reports for 5.7K at 30 fps. The service checks the property before starting. `profile: live4k` instead records the native UVC stream to MCAP.
-- `/theta/record/stop` accepts an operator request without a session ID. A mission stop uses the same origin and session ID as the start. A new camera file confirms the internal recording stopped. The camera may continue reporting a saving state until photo mode is selected.
+- `/theta/record/start` accepts operator and mission requests and starts internal recording by default. Mission requests require a holder. Set `THETA_VIDEO_PROPERTY` and `THETA_VIDEO_VALUE` to the gphoto2 configuration path (relative to `/main/`) and value that your camera reports for 5.7K at 30 fps. The service checks the property before starting. It reads the camera's 300-second clip limit, records the read-back and finalizes the session when the camera ends the clip. `profile: live4k` instead records the native UVC stream to MCAP.
+- `/theta/record/stop` accepts an operator request without a session ID. A mission stop uses the same origin, session ID and holder as the start. A new camera file confirms the internal recording stopped. The camera may continue reporting a saving state until photo mode is selected. A completed stop returns the session directory and includes a reason if the capture is incomplete.
 - `/theta/video/transfer` is a local DDS operation for the operator. After confirming idle, supply the session ID and the recording's metadata filename. The service compares two camera reads and retains the camera copy.
 - `/theta/preview/lease` takes `start`, `renew`, or `stop` and a client-defined holder. Renew every 10 seconds. The lease expires 30 seconds after its last grant or renewal. THETA restores the earlier mode when the lease ends.
-- The trusted Trigger shortcuts `/theta/mode/live`, `/theta/mode/survey`, and `/theta/photo` act as operator requests without a session ID.
-- `/theta/decoded/request` returns a single decoded image over local DDS. The service refuses the call when an internal recording holds the camera.
+- The trusted Trigger shortcuts `/theta/mode/live`, `/theta/mode/survey`, and `/theta/photo` act as operator requests without a session ID. Manual live recording is limited to 60 seconds and stops at the 2 GiB free-space floor.
+- `/theta/decoded/request` returns a single decoded image over local DDS. The service refuses the call during an internal recording or when a held live stream is unavailable.
 
 ```sh
 ros2 service call /theta/capture theta_x_ros_interfaces/srv/Capture \

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -16,12 +17,16 @@ from sensor_msgs.msg import CompressedImage
 from std_srvs.srv import Trigger
 from theta_x_ros_interfaces import msg, srv
 
-from .camera_service import CameraService, image_message, safe_file, spin_camera
+from .camera_service import CameraService, RecordingStopped, image_message, safe_file, spin_camera
 from .linux_support import device_lock, kernel_clock
 from .live import Live
-from .policy import Refused, Request
+from .policy import MAX_LEASE_SECONDS, Refused, Request
 from .ptp import PowerSavingRefused, Ptp
 from .session import write_json
+
+
+MANUAL_LIVE_DISK_FLOOR_BYTES = 2 * 1024 ** 3
+INTERNAL_CLIP_LIMIT_SECONDS = 300
 
 
 TOPIC = "/theta/image_4k/compressed"
@@ -57,20 +62,22 @@ class ThetaCamera(CameraService, Node):
         self.ptp = ptp if ptp is not None else Ptp(
             still_timeout=float(os.environ.get("THETA_STILL_TIMEOUT", "35")))
         self.ptp.report_power_settings = self.record_power_settings
-        self.ptp.check_power_saving()
+        try:
+            self.ptp.check_power_saving()
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.destroy_node()
+            raise Refused(f"THETA startup refused: {exc}") from exc
         self.live = live_factory(self.publish_h264, self.get_logger().error)
-        self.auto_bag = None
-        self.live_bag = None
         self.video_before = None
         self.video_activity = None
-        self.video_previous_mode = None
-        self.resume_live = False
+        self.video_last_recording = None
+        self.live_previous_mode = None
         self.cached_status = {**UNAVAILABLE_PTP_STATUS, **self.ptp.power_settings}
-        self.last_header = None
         self.frame_pub = self.create_publisher(CompressedImage, TOPIC, qos_profile_sensor_data)
         self.init_service("theta", "theta_link", (msg, srv), clock_source=clock_source,
                           mounts=mounts, recorder=recorder)
         self.initialize_policy_events()
+        self.recover_live_bag()
         self.status_group = MutuallyExclusiveCallbackGroup()
         self.create_timer(1.0, self.poll_usb, callback_group=self.status_group)
         for name, operation in (
@@ -104,8 +111,8 @@ class ThetaCamera(CameraService, Node):
         image.header.frame_id = "theta_link"
         image.format = "h264"
         image.data = array("B", payload)
-        self.last_header = image.header
         self.frame_pub.publish(image)
+        return image.header
 
     def record_power_settings(self, device, settings):
         power_record = {
@@ -121,12 +128,16 @@ class ThetaCamera(CameraService, Node):
     def poll_usb(self):
         if not self.ptp.io_lock.acquire(blocking=False):
             return
+        recording = None
+        connected = True
         try:
             # Skip a pending camera command. The PTP lock still serializes USB
             # traffic if a command arrives while this snapshot is in progress.
             if not self.arb.lock.acquire(blocking=False):
                 return
+            recording = self.internal_recording
             self.arb.lock.release()
+            connected = self.ptp.usb() is not None
             self.cached_status = self.ptp.status()
         except (RuntimeError, ValueError, OSError) as exc:
             self.cached_status = UNAVAILABLE_PTP_STATUS.copy()
@@ -135,23 +146,21 @@ class ThetaCamera(CameraService, Node):
             self.get_logger().warning(str(exc), throttle_duration_sec=5.0)
         finally:
             self.ptp.io_lock.release()
+        if recording is not None:
+            observed = self.capture_clock.sample()
+            with self.arb.lock:
+                if recording is self.internal_recording:
+                    self.check_internal_video(connected, observed)
 
     def device_status(self):
         return {**self.cached_status, "stream_available": self.live.ready}
 
     def change_mode(self, request, mode):
         def log(reason):
-            self.files.log(request, "mode_change", reason)
+            self.hold_event(request, "mode_change", reason)
 
         if mode != "live":
             self.live.stop()
-            self.last_header = None
-            if self.auto_bag is not None:
-                bag, self.auto_bag = self.auto_bag, None
-                try:
-                    self.stop_live_bag(bag)
-                except Exception as exc:
-                    log(f"live bag closed with error: {exc}")
         actual = self.ptp.change("photo" if mode == "asleep" else mode, log)
         if mode == "asleep":
             self.ptp.set("other/d80e", 1)
@@ -162,57 +171,91 @@ class ThetaCamera(CameraService, Node):
         self.cached_status.update(self.ptp.power_settings)
         return actual
 
-    def open_live(self, request, automatic):
-        previous = self.ptp.mode()
+    def open_live(self, request):
+        if self.live.ready:
+            return
         self.change_mode(request, "live")
-        try:
-            if self.live.ready:
-                return
-            usb = self.ptp.usb()
-            if usb is None or usb.speed < 5000:
-                raise Refused("THETA live 4K requires a USB 3 link")
-            bag = self.start_live_bag(request, "live4k")
-            if automatic:
-                self.auto_bag = bag
-            else:
-                self.live_bag = bag
-            self.live.start()
-        except Exception:
-            try:
-                self.close_live(request, previous)
-            except Exception as exc:
-                self.files.log(request, "restore_failed", str(exc))
-            raise
-
-    def close_live(self, request, previous):
+        usb = self.ptp.usb()
+        if usb is None or usb.speed < 5000:
+            raise Refused("THETA live 4K requires a USB 3 link")
         self.live.stop()
-        if self.live_bag is not None:
-            bag, self.live_bag = self.live_bag, None
-            try:
-                self.stop_live_bag(bag)
-            except Exception as exc:
-                self.files.log(request, "recording_failed", str(exc))
-        if self.auto_bag is not None:
-            bag, self.auto_bag = self.auto_bag, None
-            try:
-                self.stop_live_bag(bag)
-            except Exception as exc:
-                self.files.log(request, "recording_failed", str(exc))
-        self.change_mode(request, previous)
+        self.live.start()
+
+    def restore_live(self, request, previous):
+        self.live.stop()
+        try:
+            self.change_mode(request, previous)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.hold_event(request, "restore_failed", str(exc))
+
+    def require_reconciled_mode(self):
+        if (self.orphan_bag is not None
+                or (self.bag is not None and not self.bag.confirmed)
+                or (self.recovery_pending and self.pending_bag.exists())):
+            raise Refused("previous MCAP recording is awaiting reconciliation")
+
+    def fit_manual_recording(self):
+        return shutil.disk_usage(self.root).free >= MANUAL_LIVE_DISK_FLOOR_BYTES
 
     def manual_mode(self, request, mode):
-        self.arb.require(request, {"recording", "preview"}, preempt={"preview"})
+        self.require_reconciled_mode()
+        self.arb.require(request, {"recording", "manual live", "preview"}, preempt={"preview"})
         if mode == "live":
-            self.open_live(request, automatic=True)
+            if not self.fit_manual_recording():
+                raise Refused("THETA manual live recording disk floor reached")
+            self.start_uvc_recording(request, "manual live")
         else:
             self.change_mode(request, mode)
         return mode
+
+    def start_uvc_recording(self, request, kind):
+        if self.bag is not None or self.orphan_bag is not None or self.recovery_pending:
+            raise Refused("previous MCAP recording is awaiting reconciliation")
+        previous = self.ptp.mode()
+        try:
+            self.open_live(request)
+            return self.start_live_bag(request, "live4k", kind)
+        except Exception:
+            if self.bag is None:
+                self.restore_live(request, previous)
+            raise
+        finally:
+            if self.bag is not None:
+                self.live_previous_mode = previous
+
+    def live_bag_recovered(self, bag):
+        self.live_previous_mode = "photo"
+        if bag.stop_reason is None:
+            try:
+                self.open_live(bag.request)
+            except (RuntimeError, OSError, ValueError) as exc:
+                self.mark_live_failure(bag, str(exc))
+                self.queue_live_stop(bag, "live recording stopped after recovery failure")
+
+    def check_live_stream(self, bag):
+        if not bag.confirmed:
+            return None
+        if not self.live.ready or self.ptp.usb() is None:
+            return "THETA UVC stream or camera lost during recording"
+        if bag.kind == "manual live":
+            started = bag.metadata.data["recorder_start_monotonic"]
+            if time.monotonic() - started >= MAX_LEASE_SECONDS:
+                self.queue_live_stop(bag, "manual live recording reached its time limit")
+            elif not self.fit_manual_recording():
+                return "THETA manual live recording disk floor reached"
+        return None
+
+    def live_bag_finished(self, bag):
+        if self.live_previous_mode is not None:
+            previous, self.live_previous_mode = self.live_previous_mode, None
+            self.restore_live(bag.request, previous)
 
     def capture(self, request, message):
         return self.take_still(request, message.profile or "11K")
 
     def take_still(self, request, profile):
-        self.arb.require(request, {"recording", "preview"}, preempt={"preview"})
+        self.require_reconciled_mode()
+        self.arb.require(request, {"recording", "manual live", "preview"}, preempt={"preview"})
         with self.activity():
             self.change_mode(request, "photo")
             image = self.files.file(request.session, "jpg")
@@ -221,116 +264,172 @@ class ThetaCamera(CameraService, Node):
                 safe_file(image, lambda temp: self.ptp.still(
                     temp, profile, lambda line: self.files.log(request, "mode_change", line)))
             except Exception as exc:
-                metadata.finish(str(exc))
+                with self.data_lock:
+                    metadata.finish(str(exc))
                 raise
-            metadata.finish(file=image.name)
+            with self.data_lock:
+                metadata.finish(file=image.name)
         return image.name
 
     def prepare_preview(self, request):
-        self.arb.require(request, {"recording"})
+        self.require_reconciled_mode()
+        self.arb.require(request, {"recording", "manual live"})
         previous, was_streaming = self.ptp.mode(), self.live.ready
-        self.open_live(request, automatic=True)
+        try:
+            self.open_live(request)
+        except Exception:
+            if not was_streaming:
+                self.restore_live(request, previous)
+            raise
 
         def restore():
             if not was_streaming:
-                self.close_live(request, previous)
+                self.restore_live(request, previous)
             elif self.ptp.mode() != previous:
-                self.live.stop()
-                self.open_live(request, automatic=True)
+                self.open_live(request)
 
         return restore
 
     def decoded(self, request, _message):
-        self.arb.require(request, {"recording"} if self.video_before is not None else ())
-        previous, was_streaming = self.ptp.mode(), self.live.ready
-        if not was_streaming:
-            self.open_live(request, automatic=True)
+        self.require_reconciled_mode()
+        if self.internal_recording is not None:
+            raise Refused("decoded frames unavailable during internal recording")
+        if self.bag is not None and not self.live.ready:
+            raise Refused("decoded frames unavailable while recording stream is unavailable")
+        was_streaming = self.live.ready
+        previous = None if was_streaming else self.ptp.mode()
         try:
-            payload = self.ptp.wait(self.live.decode_input, 5, "no THETA keyframe")
-            return image_message(decode(payload), self.last_header)
-        finally:
             if not was_streaming:
-                self.close_live(request, previous)
+                self.open_live(request)
+            payload, header = self.ptp.wait(self.live.decode_input, 5, "no THETA keyframe")
+            return image_message(decode(payload), header)
+        finally:
+            if previous is not None:
+                self.restore_live(request, previous)
 
     def record_start(self, request, message):
         if request.origin not in {"operator", "mission"}:
             raise Refused("recording can be started only by operator and mission origins")
-        self.arb.require(request, {"recording", "preview"}, preempt={"preview"})
+        if request.origin == "mission" and not request.holder.strip():
+            raise Refused("mission recording requires a holder")
+        self.arb.require(request, {"recording", "manual live", "preview"}, preempt={"preview"})
+        if self.bag is not None or self.orphan_bag is not None or self.recovery_pending:
+            raise Refused("previous MCAP recording is awaiting reconciliation")
         profile = message.profile or "5.7K30"
-        if profile not in {"5.7K30", "live4k"}:
-            raise Refused("THETA recording profile must be 5.7K30 or live4k")
-        self.video_previous_mode = self.ptp.mode()
-        self.resume_live = self.live.ready
         if profile == "live4k":
-            # Replace an automatic live bag with the mission's named bag.
-            self.close_live(request, self.video_previous_mode)
-            self.open_live(request, automatic=False)
-        else:
-            activity = self.activity()
-            before = metadata = None
+            return self.start_uvc_recording(request, "recording")
+        if profile != "5.7K30":
+            raise Refused("THETA recording profile must be 5.7K30 or live4k")
+        return self.start_internal_video(request, profile)
+
+    def start_internal_video(self, request, profile):
+        activity = self.activity()
+        metadata = None
+        attempted_start = False
+        try:
+            self.change_mode(request, "video")
+            if self.ptp.get("other/d808") == "1":
+                raise Refused("THETA camera already reports internal recording")
+            self.ptp.verify_video_settings(os.environ.get("THETA_VIDEO_PROPERTY"),
+                                           os.environ.get("THETA_VIDEO_VALUE"))
+            limit = int(self.ptp.get("other/d823"), 10)
+            before = set(self.ptp.video_files())
+            metadata = self.begin_recording(
+                request, profile, transfer="recording", camera_files_before=sorted(before),
+                max_recordable_seconds=limit)
+            if limit != INTERNAL_CLIP_LIMIT_SECONDS:
+                raise Refused(f"THETA clip limit is {limit} s; expected {INTERNAL_CLIP_LIMIT_SECONDS} s")
+            attempted_start = True
+            self.ptp.video_start()
+        except Exception as exc:
             try:
-                self.change_mode(request, "video")
-                self.ptp.verify_video_settings(os.environ.get("THETA_VIDEO_PROPERTY"),
-                                               os.environ.get("THETA_VIDEO_VALUE"))
-                before = set(self.ptp.video_files())
-                metadata = self.begin_recording(request, profile, transfer="recording")
-                metadata.data["camera_files_before"] = sorted(before)
-                metadata.write()
-                self.ptp.video_start()
-            except Exception as exc:
-                self.finish_recording(str(exc))
-                if metadata is not None:
-                    # A timed-out command can have reached the camera. Preserve
-                    # the hold and metadata until an operator can confirm stop.
+                if attempted_start:
                     try:
-                        possibly_recording = self.ptp.get("other/d808") != "0"
-                    except Exception:
-                        possibly_recording = True
-                    if possibly_recording:
-                        self.video_before, self.video_activity = before, activity
-                        self.recording = metadata
-                        self.arb.grant(request, "recording")
-                    else:
-                        activity.close()
-                else:
-                    activity.close()
-                raise
-            self.video_activity, self.video_before = activity, before
+                        self.ptp.terminate_video()
+                    except (RuntimeError, ValueError, OSError) as stop_error:
+                        self.hold_event(request, "cleanup_failed", str(stop_error))
+                if metadata is not None:
+                    with self.data_lock:
+                        metadata.finish(str(exc), start_error=str(exc), transfer="failed")
+            finally:
+                activity.close()
+            raise
+        with self.data_lock:
+            self.internal_recording = metadata
+        self.video_activity, self.video_before = activity, before
+        self.video_last_recording = self.capture_clock.sample()
         self.arb.grant(request, "recording")
-        return str(self.recording.path.parent)
+        return str(metadata.path.parent)
+
+    def check_internal_video(self, connected, observed):
+        state = self.cached_status
+        if not connected or state["mode"] not in {"video", "unavailable"}:
+            self.finish_internal_video("camera lost during internal recording", observed,
+                                       error="THETA camera lost during internal recording")
+            return
+        if state["mode"] != "video":
+            return
+        capture_ended = state["capture_state"] not in {"recording", "unavailable"}
+        if state["recording_seconds_left"] == 0 or capture_ended:
+            self.finish_internal_video("camera_clip_limit", observed, automatic=True)
+        elif state["capture_state"] == "recording":
+            self.video_last_recording = observed
+
+    def finish_internal_video(self, reason, observed=None, *, automatic=False, error=None):
+        hold = self.arb.holds["recording"]
+        metadata, activity = self.internal_recording, self.video_activity
+        files = []
+        try:
+            if error is None:
+                files = self.ptp.video_stop_files(self.video_before, terminate=not automatic)
+                if len(files) > 1 and not automatic:
+                    error = "more than one new video, so camera file identity is ambiguous"
+        except (RuntimeError, ValueError, OSError) as exc:
+            error = str(exc)
+        try:
+            with self.data_lock:
+                error = error or metadata.data.get("pose_log_error")
+                fields = {
+                    "camera_files": files, "camera_file": files[0] if len(files) == 1 else None,
+                    "transfer": "failed" if error else "pending", "end_reason": reason,
+                }
+                if automatic:
+                    fields["camera_end_window_ns"] = [
+                        self.video_last_recording.wall_ns, observed.wall_ns]
+                metadata.finish(error, end_sample=observed, **fields)
+        except OSError as exc:
+            error = error or str(exc)
+            self.get_logger().error(f"cannot finalize internal video metadata: {exc}")
+        finally:
+            with self.data_lock:
+                self.internal_recording = None
+            self.video_activity = self.video_before = self.video_last_recording = None
+            activity.close()
+            self.arb.end("recording", "failure" if error else "stop",
+                         f"{reason}: {error}" if error else reason)
+        stopped = RecordingStopped(str(metadata.path.parent), error)
+        self.last_stop = (hold.request, stopped)
+        if self.ptp.usb() is not None:
+            try:
+                self.change_mode(hold.request, "photo")
+            except (RuntimeError, ValueError, OSError) as exc:
+                self.hold_event(hold.request, "restore_failed", str(exc))
+        return stopped
 
     def record_stop(self, request, _message):
-        self.arb.owned(request, "recording")
-        if self.recording is None:
-            raise Refused("recording metadata is unavailable")
-        directory = str(self.recording.path.parent)
-        if self.video_before is not None:
-            file = self.ptp.video_stop(self.video_before)
-            self.finish_recording(camera_file=file, transfer="pending")
-            self.video_before = None
-            self.video_activity.close()
-            self.video_activity = None
-            self.arb.end("recording", "stop", f"internal video file confirmed after stop by {request.origin}")
-            self.change_mode(request, "photo")
-        else:
-            bag, self.live_bag = self.live_bag, None
-            self.live.stop()
-            self.arb.end("recording", "stop", f"live recording stopped by {request.origin}")
-            try:
-                self.stop_live_bag(bag)
-            finally:
-                if self.resume_live:
-                    self.open_live(request, automatic=True)
-                else:
-                    self.change_mode(request, self.video_previous_mode)
-        return directory
+        if self.internal_recording is None:
+            return self.request_live_stop(request)
+        if request.origin != "operator":
+            self.arb.owned(request, "recording")
+        disconnected = "THETA camera lost during internal recording" if self.ptp.usb() is None else None
+        return self.finish_internal_video(f"internal recording stopped by {request.origin}",
+                                          error=disconnected)
 
     def transfer(self, request, message):
         if request.origin != "operator" or not message.idle_confirmed:
             raise Refused("operator confirmation of idle is required for transfer")
-        self.arb.require(request, {"recording", "preview"})
-        if self.auto_bag is not None:
-            raise Refused("live capture is active; stop it before transfer")
+        self.require_reconciled_mode()
+        self.arb.require(request, {"recording", "manual live", "preview"})
         directory = self.files.directory(request.session)
         name = message.metadata_file
         if not re.fullmatch(r"theta_[0-9]+_[a-f0-9]{32}\.json", name):
@@ -338,7 +437,8 @@ class ThetaCamera(CameraService, Node):
         path = directory / name
         if path.is_symlink():
             raise Refused("metadata path must not be a symlink")
-        data = json.loads(path.read_text())
+        with self.data_lock:
+            data = json.loads(path.read_text())
         if data["camera"] != "theta" or data["session_id"] != (request.session or None):
             raise Refused("recording metadata does not match this session")
         if not data["complete"] or not data["camera_file"]:
@@ -357,27 +457,23 @@ class ThetaCamera(CameraService, Node):
                 self.change_mode(request, "photo")
                 safe_file(output, download)
             except Exception as exc:
-                data.update(transfer="failed", transfer_reason=str(exc))
-                write_json(path, data)
+                with self.data_lock:
+                    data.update(transfer="failed", transfer_reason=str(exc))
+                    write_json(path, data)
                 raise
-            data.update(transfer="verified", file=output.name, sha256=checksum,
-                        transfer_reason=None)
-            write_json(path, data)
-            write_json(output.with_suffix(".mp4.json"), data)
+            with self.data_lock:
+                data.update(transfer="verified", file=output.name, sha256=checksum,
+                            transfer_reason=None)
+                write_json(path, data)
+                write_json(output.with_suffix(".mp4.json"), data)
         return output.name
 
     def close_camera(self):
+        self.close_live_bag()
         self.live.stop()
-        for bag in (self.auto_bag, self.live_bag):
-            if bag is not None:
-                try:
-                    self.stop_live_bag(bag)
-                except Exception as exc:
-                    self.get_logger().error(str(exc))
-        if self.video_activity:
-            # The camera may still be recording. Persist incomplete metadata.
-            self.finish_recording("service interrupted before internal stop")
-            self.video_activity.close()
+        if self.internal_recording is not None:
+            self.finish_internal_video("camera service interrupted",
+                                       error="service interrupted before internal stop")
 
 
 def main(args=None):

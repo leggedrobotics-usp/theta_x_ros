@@ -50,10 +50,9 @@ class Arbitration:
         self.holds = {}
 
     def run(self, request, operation):
-        # Refuse callers arriving during a synchronous command. Queuing them
-        # could execute a request after the caller's service timeout.
+        # Allow a status tick to finish without queuing behind a long command.
         self.log(request, "request")
-        if not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(timeout=0.25):
             reason = "camera operation in progress"
             self.log(request, "refusal", reason)
             raise Refused(reason)
@@ -108,8 +107,6 @@ class Arbitration:
         hold = self.holds.get(kind)
         if hold is None:
             raise Refused(f"no active {kind}")
-        if kind == "recording" and request.origin == "operator":
-            return hold
         if kind == "preview":
             matches = request.holder and request.holder == hold.request.holder
         else:

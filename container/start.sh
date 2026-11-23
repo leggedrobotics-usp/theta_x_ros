@@ -13,6 +13,16 @@ cmp -s "$FASTRTPS_DEFAULT_PROFILES_FILE" /opt/camera/dds/loopback.xml || {
     exit 1
 }
 [[ "${ROS_DOMAIN_ID:-}" == 93 ]] || { echo 'Stage 1 requires ROS_DOMAIN_ID=93' >&2; exit 1; }
+case "${JETSON_CHECK:-1}" in
+    0)
+        [[ "${CAMERA_TEST_MODE:-0}" == 1 ]] || {
+            echo 'JETSON_CHECK=0 is test-only (requires CAMERA_TEST_MODE=1)' >&2
+            exit 1
+        }
+        ;;
+    1) ;;
+    *) echo 'JETSON_CHECK must be 0 or 1' >&2; exit 1 ;;
+esac
 if [[ "${JETSON_CHECK:-1}" == 1 ]]; then
     [[ "${LD_LIBRARY_PATH:-}" == /usr/lib/aarch64-linux-gnu ]] || {
         echo 'Set LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu before opening a camera' >&2

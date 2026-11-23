@@ -292,21 +292,20 @@ class Ptp:
         self.wait(lambda: self.get("other/d808") == "1", 5,
                   "THETA did not confirm internal recording")
 
-    def video_stop(self, before):
+    def terminate_video(self):
         if self.get("other/d808") == "1":
             self.execute("--set-config", "opcode=0x1018,0xFFFFFFFF")
 
-        def new_file():
+    def video_stop_files(self, before, *, terminate=True):
+        if terminate:
+            self.terminate_video()
+
+        def new_files():
             current = self.video_files()
-            added = current.keys() - before
-            if len(added) == 1:
-                return current[added.pop()]
-            if len(added) > 1:
-                raise ValueError("more than one new video, so camera file identity is ambiguous")
-            return None
+            return [current[key] for key in sorted(current.keys() - before)]
 
         # The THETA can keep reporting d808=4 after the file has closed.
-        return self.wait(new_file, 60, "THETA did not list a new internal video file")
+        return self.wait(new_files, 60, "THETA did not list new internal video files")
 
     def transfer(self, file, path):
         identity = (file["folder"], file["name"])

@@ -1,6 +1,5 @@
 """Read native per-UVC-frame H.264 from the managed THETA helper."""
 
-from collections import deque
 import re
 import struct
 import subprocess
@@ -70,12 +69,12 @@ class Live:
         self.process = self.thread = None
         self.last = 0.0
         self.parameter_sets = {}
-        self.gop = deque(maxlen=120)
+        self.keyframe = None
         self.failure = None
 
     @property
     def ready(self):
-        return self.process is not None and self.process.poll() is None and time.monotonic() - self.last < 2
+        return self.process is not None and self.process.poll() is None and self.failure is None and time.monotonic() - self.last < 2
 
     def start(self):
         if self.process is not None:
@@ -97,8 +96,8 @@ class Live:
             with self.pipeline() as pipeline:
                 for native in frames(process.stdout):
                     payload = pipeline.frame(native)
-                    self.remember(payload)
-                    self.publish(payload)
+                    header = self.publish(payload)
+                    self.remember(payload, header)
         except Exception as exc:
             self.log(str(exc))
         finally:
@@ -106,7 +105,7 @@ class Live:
                 self.failure = "THETA UVC read ended"
                 self.condition.notify_all()
 
-    def remember(self, payload):
+    def remember(self, payload, header):
         delimiters = list(START_CODE.finditer(payload))
         nal_types = set()
         with self.condition:
@@ -119,18 +118,16 @@ class Live:
                     end = delimiters[i + 1].start() if i + 1 < len(delimiters) else len(payload)
                     self.parameter_sets[code] = payload[marker.start():end]
             if 5 in nal_types:
-                self.gop.clear()
-                self.gop.append(b"".join(self.parameter_sets.values()))
-            if self.gop:
-                self.gop.append(payload)
+                parameters = b"".join(self.parameter_sets.get(code, b"") for code in (7, 8))
+                self.keyframe = parameters + payload, header
             self.last = time.monotonic()
             self.condition.notify_all()
 
     def decode_input(self):
         with self.condition:
-            if not self.gop or not self.ready:
+            if self.keyframe is None or not self.ready:
                 raise RuntimeError("no decodable live THETA key frame")
-            return b"".join(self.gop)
+            return self.keyframe
 
     def stop(self):
         process, self.process = self.process, None
@@ -146,5 +143,5 @@ class Live:
         self.thread.join()
         process.stdout.close()
         with self.condition:
-            self.gop.clear()
+            self.keyframe = None
             self.parameter_sets.clear()
