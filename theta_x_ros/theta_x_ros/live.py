@@ -6,7 +6,10 @@ import subprocess
 from threading import Condition, Thread
 import time
 
+from .ptp import UvcReleaseError
 
+
+STOP_TIMEOUT = 3
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 START_CODE = re.compile(b"\x00\x00(?:\x00)?\x01")
 
@@ -73,8 +76,16 @@ class Live:
         self.failure = None
 
     @property
+    def opened(self):
+        return self.process is not None
+
+    @property
+    def active(self):
+        return self.process is not None and self.process.poll() is None
+
+    @property
     def ready(self):
-        return self.process is not None and self.process.poll() is None and self.failure is None and time.monotonic() - self.last < 2
+        return self.active and self.failure is None and time.monotonic() - self.last < 2
 
     def start(self):
         if self.process is not None:
@@ -130,18 +141,20 @@ class Live:
             return self.keyframe
 
     def stop(self):
-        process, self.process = self.process, None
+        process = self.process
         if process is None:
             return
-        if process.poll() is None:
+        if self.active:
             process.terminate()
             try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        self.thread.join()
+                process.wait(timeout=STOP_TIMEOUT)
+            except subprocess.TimeoutExpired as exc:
+                raise UvcReleaseError("THETA UVC helper did not exit; mode change refused") from exc
+        self.thread.join(timeout=STOP_TIMEOUT)
+        if self.thread.is_alive():
+            raise UvcReleaseError("THETA UVC frame reader did not exit; mode change refused")
         process.stdout.close()
+        self.process = self.thread = None
         with self.condition:
             self.keyframe = None
             self.parameter_sets.clear()

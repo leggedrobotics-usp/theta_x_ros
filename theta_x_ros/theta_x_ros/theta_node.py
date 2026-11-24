@@ -21,7 +21,7 @@ from .camera_service import CameraService, RecordingStopped, image_message, safe
 from .linux_support import device_lock, kernel_clock
 from .live import Live
 from .policy import MAX_LEASE_SECONDS, Refused, Request
-from .ptp import PowerSavingRefused, Ptp
+from .ptp import PowerSavingRefused, Ptp, UvcReleaseError, health_values, power_off_flags
 from .session import write_json
 
 
@@ -33,7 +33,6 @@ TOPIC = "/theta/image_4k/compressed"
 UNAVAILABLE_PTP_STATUS = {
     "mode": "unavailable",
     "capture_state": "unavailable",
-    "battery_percent": -1,
     "recording_seconds_left": -1,
     "sleep_delay_seconds": -1,
     "auto_power_off_delay_seconds": -1,
@@ -68,11 +67,18 @@ class ThetaCamera(CameraService, Node):
             self.destroy_node()
             raise Refused(f"THETA startup refused: {exc}") from exc
         self.live = live_factory(self.publish_h264, self.get_logger().error)
+        self.ptp.stream_active = lambda: self.live.active
         self.video_before = None
         self.video_activity = None
         self.video_last_recording = None
         self.live_previous_mode = None
         self.cached_status = {**UNAVAILABLE_PTP_STATUS, **self.ptp.power_settings}
+        self.health = health_values()
+        self.health_stamp_ns = 0
+        self.last_error_info = -1
+        self.usb_loss_reported = False
+        self.power_off_cause = ""
+        self.live_end_health = None
         self.frame_pub = self.create_publisher(CompressedImage, TOPIC, qos_profile_sensor_data)
         self.init_service("theta", "theta_link", (msg, srv), clock_source=clock_source,
                           mounts=mounts, recorder=recorder)
@@ -125,6 +131,54 @@ class ThetaCamera(CameraService, Node):
             write_json(record_path, {**record, **power_record})
         self.get_logger().info(json.dumps(power_record, sort_keys=True))
 
+    def remember_health(self, readings, phase):
+        previous, self.health = self.health, readings
+        valid = any(readings[key] >= 0 for key in ("battery_percent", "error_info", "battery_status_code"))
+        self.health_stamp_ns = time.time_ns() if valid else 0
+        if readings["error_info"] >= 0:
+            self.last_error_info = readings["error_info"]
+        if valid:
+            self.usb_loss_reported = False
+            self.power_off_cause = ""
+        if previous != readings or phase in {"before_live", "after_live"}:
+            row = json.dumps({"event": "theta_health_changed" if previous != readings else "theta_health",
+                              "phase": phase, **self.health_snapshot()}, sort_keys=True)
+            log = self.get_logger()
+            if readings["board_temperature_warning"]:
+                log.warning(row)
+            else:
+                log.info(row)
+
+    def health_snapshot(self):
+        return {**self.health, "health_stamp_ns": self.health_stamp_ns,
+                "power_off_cause": self.power_off_cause, "last_error_info": self.last_error_info}
+
+    def refresh_health(self, phase):
+        self.remember_health(self.ptp.health(), phase)
+        return self.health_snapshot()
+
+    def report_usb_loss(self, reason):
+        if not self.usb_loss_reported:
+            self.usb_loss_reported = True
+            self.power_off_cause = ", ".join(power_off_flags(self.last_error_info))
+            self.health, self.health_stamp_ns = health_values(), 0
+            self.get_logger().warning(json.dumps({
+                "event": "theta_usb_lost", "last_error_info": self.last_error_info,
+                "power_off_cause": self.power_off_cause or None,
+            }, sort_keys=True))
+        if self.power_off_cause:
+            return f"{reason}: {self.power_off_cause} (last ErrorInfo 0x{self.last_error_info:08x})"
+        return reason
+
+    def begin(self, request, path, profile, transfer=None):
+        if not self.live.active:
+            self.refresh_health("capture_start")
+        with self.data_lock:
+            metadata = super().begin(request, path, profile, transfer)
+            metadata.data["theta_health_start"] = self.health_snapshot()
+            metadata.write()
+            return metadata
+
     def poll_usb(self):
         if not self.ptp.io_lock.acquire(blocking=False):
             return
@@ -138,8 +192,13 @@ class ThetaCamera(CameraService, Node):
             recording = self.internal_recording
             self.arb.lock.release()
             connected = self.ptp.usb() is not None
-            self.cached_status = self.ptp.status()
+            status = self.ptp.status()
+            if "error_info" in status:
+                self.remember_health({name: status.pop(name) for name in self.health}, "poll")
+            self.cached_status = status
         except (RuntimeError, ValueError, OSError) as exc:
+            if not connected:
+                self.report_usb_loss("THETA USB unavailable")
             self.cached_status = UNAVAILABLE_PTP_STATUS.copy()
             if isinstance(exc, PowerSavingRefused):
                 self.cached_status.update(exc.settings)
@@ -153,38 +212,60 @@ class ThetaCamera(CameraService, Node):
                     self.check_internal_video(connected, observed)
 
     def device_status(self):
-        return {**self.cached_status, "stream_available": self.live.ready}
+        return {**self.cached_status, **self.health, "health_stamp_ns": self.health_stamp_ns,
+                "power_off_cause": self.power_off_cause, "stream_available": self.live.ready}
 
     def change_mode(self, request, mode):
         def log(reason):
             self.hold_event(request, "mode_change", reason)
 
-        if mode != "live":
-            self.live.stop()
-        actual = self.ptp.change("photo" if mode == "asleep" else mode, log)
-        if mode == "asleep":
-            self.ptp.set("other/d80e", 1)
-            actual = self.ptp.wait(lambda: self.ptp.mode() == "asleep" and "asleep",
-                                   5, "THETA did not restore sleep mode")
-            log(f"read back mode {actual}")
-        self.cached_status["mode"] = actual
-        self.cached_status.update(self.ptp.power_settings)
-        return actual
+        with self.ptp.io_lock:
+            if mode != "live":
+                self.stop_live()
+            actual = self.ptp.change("photo" if mode == "asleep" else mode, log)
+            if mode == "asleep":
+                self.ptp.set("other/d80e", 1)
+                actual = self.ptp.wait(lambda: self.ptp.mode() == "asleep" and "asleep",
+                                       5, "THETA did not restore sleep mode")
+                log(f"read back mode {actual}")
+            self.cached_status["mode"] = actual
+            self.cached_status.update(self.ptp.power_settings)
+            return actual
+
+    def stop_live(self):
+        opened = self.live.opened
+        self.live.stop()
+        if opened:
+            device = self.ptp.usb()
+            if device is None:
+                self.report_usb_loss("THETA USB unavailable after live")
+                self.live_end_health = self.health_snapshot()
+                raise UvcReleaseError("THETA disappeared during live stream shutdown")
+            self.ptp.wait_for_live_interface(device)
+            self.live_end_health = self.refresh_health("after_live")
 
     def open_live(self, request):
-        if self.live.ready:
-            return
-        self.change_mode(request, "live")
-        usb = self.ptp.usb()
-        if usb is None or usb.speed < 5000:
-            raise Refused("THETA live 4K requires a USB 3 link")
-        self.live.stop()
-        self.live.start()
+        with self.ptp.io_lock:
+            if self.live.ready:
+                return
+            self.stop_live()
+            self.change_mode(request, "live")
+            usb = self.ptp.usb()
+            if usb is None or usb.speed < 5000:
+                raise Refused("THETA live 4K requires a USB 3 link")
+            self.live_end_health = None
+            self.refresh_health("before_live")
+            self.live.start()
+
+    def end_live(self, request, previous):
+        with self.ptp.io_lock:
+            if previous == "live":
+                self.stop_live()
+            return self.change_mode(request, previous)
 
     def restore_live(self, request, previous):
-        self.live.stop()
         try:
-            self.change_mode(request, previous)
+            self.end_live(request, previous)
         except (RuntimeError, ValueError, OSError) as exc:
             self.hold_event(request, "restore_failed", str(exc))
 
@@ -215,6 +296,8 @@ class ThetaCamera(CameraService, Node):
         try:
             self.open_live(request)
             return self.start_live_bag(request, "live4k", kind)
+        except UvcReleaseError:
+            raise
         except Exception:
             if self.bag is None:
                 self.restore_live(request, previous)
@@ -235,8 +318,10 @@ class ThetaCamera(CameraService, Node):
     def check_live_stream(self, bag):
         if not bag.confirmed:
             return None
-        if not self.live.ready or self.ptp.usb() is None:
-            return "THETA UVC stream or camera lost during recording"
+        if self.ptp.usb() is None:
+            return self.report_usb_loss("THETA camera lost during live recording")
+        if not self.live.ready:
+            return "THETA UVC stream lost during recording"
         if bag.kind == "manual live":
             started = bag.metadata.data["recorder_start_monotonic"]
             if time.monotonic() - started >= MAX_LEASE_SECONDS:
@@ -249,6 +334,13 @@ class ThetaCamera(CameraService, Node):
         if self.live_previous_mode is not None:
             previous, self.live_previous_mode = self.live_previous_mode, None
             self.restore_live(bag.request, previous)
+        with self.data_lock:
+            try:
+                bag.metadata.data["theta_health_end"] = self.live_end_health or self.health_snapshot()
+                bag.metadata.write()
+                self.write_bag_sidecar(bag.metadata.path, bag.metadata.data)
+            except OSError as exc:
+                self.get_logger().error(f"cannot write final THETA health: {exc}")
 
     def capture(self, request, message):
         return self.take_still(request, message.profile or "11K")
@@ -277,16 +369,30 @@ class ThetaCamera(CameraService, Node):
         previous, was_streaming = self.ptp.mode(), self.live.ready
         try:
             self.open_live(request)
+        except UvcReleaseError:
+            raise
         except Exception:
             if not was_streaming:
                 self.restore_live(request, previous)
             raise
 
         def restore():
-            if not was_streaming:
-                self.restore_live(request, previous)
-            elif self.ptp.mode() != previous:
-                self.open_live(request)
+            try:
+                if not was_streaming:
+                    actual = self.end_live(request, previous)
+                else:
+                    actual = self.ptp.mode()
+                    if actual != previous:
+                        self.open_live(request)
+                        actual = self.ptp.mode()
+            except (RuntimeError, OSError, ValueError) as exc:
+                try:
+                    actual = self.ptp.read_mode(allow_ptp=not isinstance(exc, UvcReleaseError))
+                except (RuntimeError, OSError, ValueError):
+                    actual = "unknown (PTP readback failed)"
+                raise Refused(f"THETA preview could not restore {previous}; observed {actual}: {exc}") from exc
+            if actual != previous:
+                raise Refused(f"THETA preview could not restore {previous}; observed {actual}")
 
         return restore
 
@@ -364,8 +470,10 @@ class ThetaCamera(CameraService, Node):
     def check_internal_video(self, connected, observed):
         state = self.cached_status
         if not connected or state["mode"] not in {"video", "unavailable"}:
-            self.finish_internal_video("camera lost during internal recording", observed,
-                                       error="THETA camera lost during internal recording")
+            error = "THETA camera lost during internal recording"
+            if not connected:
+                error = self.report_usb_loss(error)
+            self.finish_internal_video("camera lost during internal recording", observed, error=error)
             return
         if state["mode"] != "video":
             return
@@ -382,6 +490,7 @@ class ThetaCamera(CameraService, Node):
         try:
             if error is None:
                 files = self.ptp.video_stop_files(self.video_before, terminate=not automatic)
+                self.refresh_health("internal_stop")
                 if len(files) > 1 and not automatic:
                     error = "more than one new video, so camera file identity is ambiguous"
         except (RuntimeError, ValueError, OSError) as exc:
@@ -392,6 +501,7 @@ class ThetaCamera(CameraService, Node):
                 fields = {
                     "camera_files": files, "camera_file": files[0] if len(files) == 1 else None,
                     "transfer": "failed" if error else "pending", "end_reason": reason,
+                    "theta_health_end": self.health_snapshot(),
                 }
                 if automatic:
                     fields["camera_end_window_ns"] = [
@@ -421,7 +531,9 @@ class ThetaCamera(CameraService, Node):
             return self.request_live_stop(request)
         if request.origin != "operator":
             self.arb.owned(request, "recording")
-        disconnected = "THETA camera lost during internal recording" if self.ptp.usb() is None else None
+        disconnected = None
+        if self.ptp.usb() is None:
+            disconnected = self.report_usb_loss("THETA camera lost during internal recording")
         return self.finish_internal_video(f"internal recording stopped by {request.origin}",
                                           error=disconnected)
 
@@ -470,7 +582,11 @@ class ThetaCamera(CameraService, Node):
 
     def close_camera(self):
         self.close_live_bag()
-        self.live.stop()
+        try:
+            with self.ptp.io_lock:
+                self.stop_live()
+        except (RuntimeError, OSError, ValueError) as exc:
+            self.get_logger().warning(str(exc))
         if self.internal_recording is not None:
             self.finish_internal_video("camera service interrupted",
                                        error="service interrupted before internal stop")

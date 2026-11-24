@@ -10,3 +10,11 @@ int32 battery_percent
 int32 recording_seconds_left
 int32 sleep_delay_seconds
 int32 auto_power_off_delay_seconds
+
+int32 battery_status_code
+string battery_status
+int64 error_info
+string[] error_flags
+bool board_temperature_warning
+uint64 health_stamp_ns
+string power_off_cause

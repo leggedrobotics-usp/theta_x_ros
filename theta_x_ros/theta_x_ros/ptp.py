@@ -1,6 +1,6 @@
 """THETA X PTP operations and USB re-enumeration."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import hashlib
 from pathlib import Path
@@ -19,6 +19,57 @@ CAPTURE = {0: "standby", 1: "recording", 2: "self-timer", 3: "bracket", 4: "savi
 SLEEP_OFF = frozenset({0, 65535})
 
 
+# THETA X tables in Ricoh's USB API, property/error_info.md and battery_status.md.
+ERROR_FLAGS = {
+    0x00000001: "insufficient_memory",
+    0x00000004: "excessive_file_number",
+    0x00000008: "clock_not_set",
+    0x00000010: "electronic_compass_error",
+    0x00000020: "unsupported_media_type",
+    0x00000040: "unsupported_file_system",
+    0x00000100: "media_not_ready",
+    0x00000200: "insufficient_battery",
+    0x00000400: "invalid_file",
+    0x00000800: "plugin_boot_error",
+    0x00001000: "in_progress_or_cannot_record",
+    0x00002000: "cannot_record_due_to_low_battery",
+    0x00100000: "board_temperature_warning",
+    0x00200000: "battery_temperature_error",
+    0x00400000: "shooting_hardware_failure",
+    0x00800000: "software_error",
+    0x08000000: "internal_memory_access_error",
+    0x20000000: "miscellaneous_error",
+    0x40000000: "charging_error",
+    0x80000000: "board_temperature_error",
+}
+POWER_OFF_BITS = (0x00200000, 0x40000000, 0x80000000)
+CHARGING_STATUS = {0: "not charging", 1: "charging", 2: "fully charged"}
+HEALTH_PATHS = ("status/batterylevel", "other/d006", "other/d80c")
+
+
+def parse_integer(value):
+    value = value.rstrip("%")
+    return int(value, 16 if value.lower().startswith("0x") else 10)
+
+
+def health_values(percent=-1, error=-1, charging=-1):
+    flags = [flag for mask, flag in ERROR_FLAGS.items() if error >= 0 and error & mask]
+    battery_status = "unavailable" if charging == -1 else CHARGING_STATUS.get(charging, "unknown")
+    return {
+        "battery_percent": percent, "error_info": error, "battery_status_code": charging,
+        "battery_status": battery_status, "error_flags": flags,
+        "board_temperature_warning": "board_temperature_warning" in flags,
+    }
+
+
+def power_off_flags(error):
+    return [ERROR_FLAGS[mask] for mask in POWER_OFF_BITS if error >= 0 and error & mask]
+
+
+class UvcReleaseError(RuntimeError):
+    """An unsafe UVC-to-PTP hand-off, including loss of its USB identity."""
+
+
 class PowerSavingRefused(RuntimeError):
     def __init__(self, settings):
         self.settings = settings
@@ -33,6 +84,7 @@ class UsbDevice:
     bus: int
     device: int
     speed: float
+    sysfs_path: Path | None = field(default=None, compare=False)
 
     @property
     def port(self):
@@ -49,7 +101,7 @@ def theta_usb(sysfs=Path("/sys/bus/usb/devices")):
             if product in {"0373", "2717"}:
                 devices.append(UsbDevice(
                     product, int((entry / "busnum").read_text()), int((entry / "devnum").read_text()),
-                    float((entry / "speed").read_text())))
+                    float((entry / "speed").read_text()), entry))
         except OSError as exc:
             # A sysfs attribute can disappear while USB is re-enumerating.
             if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ENODEV}:
@@ -57,6 +109,29 @@ def theta_usb(sysfs=Path("/sys/bus/usb/devices")):
     if len(devices) > 1:
         raise RuntimeError("multiple THETA X USB devices found")
     return devices[0] if devices else None
+
+
+def live_interface_released(device):
+    """Read the live USB interface without opening or sending anything to the camera."""
+    path = device.sysfs_path
+    if path is None:
+        return False
+    interfaces = list(path.glob(f"{path.name}:*.3"))
+    if len(interfaces) != 1:
+        return False
+    interface, = interfaces
+    try:
+        alternate = int((interface / "bAlternateSetting").read_text())
+    except FileNotFoundError:
+        return False
+    try:
+        driver = (interface / "driver").readlink().name
+    except FileNotFoundError:
+        driver = ""
+    # The kernel represents a userspace claim as an usbfs driver binding.
+    # uvcvideo may rebind on close; its idle altsetting is safe for PTP.
+    # Linux drivers/usb/core/devio.c, claimintf() and releaseintf().
+    return alternate == 0 and driver in {"", "uvcvideo"}
 
 
 def jpeg_size(path):
@@ -98,20 +173,29 @@ def digest(path):
 
 class Ptp:
     def __init__(self, usb=theta_usb, run=subprocess.run, monotonic=time.monotonic,
-                 sleep=time.sleep, still_timeout=35, transfer_timeout=1800):
+                 sleep=time.sleep, still_timeout=35, transfer_timeout=1800,
+                 interface_released=live_interface_released):
         self.usb, self.run, self.monotonic, self.sleep = usb, run, monotonic, sleep
         self.still_timeout = still_timeout
         self.transfer_timeout = transfer_timeout
         self.io_lock = RLock()
+        self.stream_active = lambda: False
+        self.interface_released = interface_released
         self.report_power_settings = None
         self.power_device = None
         self.power_settings = {}
 
     def execute(self, *args, timeout=5, allow_disconnect=False):
         with self.io_lock:
+            if self.stream_active():
+                raise UvcReleaseError("THETA UVC helper is active; PTP command refused")
             device = self.usb()
             if device is None:
                 raise RuntimeError("THETA X USB device not found")
+            if device.product == "2717" and not self.interface_released(device):
+                raise UvcReleaseError("THETA live USB interface 3 is not released; PTP command refused")
+            if self.usb() != device:
+                raise UvcReleaseError("THETA USB device changed before PTP command")
             try:
                 # gphoto2 may recreate a staging file when overwriting it.
                 result = self.run(["gphoto2", "--port", device.port, *args],
@@ -123,12 +207,35 @@ class Ptp:
                 raise RuntimeError(f"THETA gphoto2 {args[0]}: {result.stderr.strip()}")
             return result.stdout
 
+    @staticmethod
+    def current_values(text):
+        return [line.removeprefix("Current: ").strip()
+                for line in text.splitlines() if line.startswith("Current: ")]
+
     def get(self, path):
-        text = self.execute("--get-config", "/main/" + path)
-        for line in text.splitlines():
-            if line.startswith("Current: "):
-                return line.removeprefix("Current: ").strip()
+        values = self.current_values(self.execute("--get-config", "/main/" + path))
+        if values:
+            return values[0]
         raise RuntimeError(f"gphoto2 returned no current value for {path}")
+
+    def integer(self, path):
+        try:
+            return parse_integer(self.get(path))
+        except UvcReleaseError:
+            raise
+        except (RuntimeError, ValueError):
+            return -1
+
+    def health(self):
+        args = [part for path in HEALTH_PATHS for part in ("--get-config", "/main/" + path)]
+        try:
+            percent, error, charging = map(parse_integer, self.current_values(self.execute(*args)))
+        except UvcReleaseError:
+            raise
+        except (RuntimeError, ValueError):
+            # Keep the available readings if firmware does not expose one property.
+            percent, error, charging = (self.integer(path) for path in HEALTH_PATHS)
+        return health_values(percent, error, charging)
 
     def set(self, path, value, **kwargs):
         self.execute("--set-config", f"/main/{path}={value}", **kwargs)
@@ -138,7 +245,7 @@ class Ptp:
         while True:
             try:
                 result = predicate()
-            except PowerSavingRefused:
+            except (PowerSavingRefused, UvcReleaseError):
                 raise
             except RuntimeError:
                 result = None
@@ -174,6 +281,8 @@ class Ptp:
                 "sleep_delay_seconds": int(self.get("other/d803"), 10),
                 "auto_power_off_delay_seconds": int(self.get("other/d81b"), 10),
             }
+        except UvcReleaseError:
+            raise
         except (OSError, RuntimeError, ValueError) as exc:
             raise RuntimeError(f"THETA power-saving check failed: {exc}") from exc
         if self.usb() != device:
@@ -184,9 +293,21 @@ class Ptp:
         self.power_device = device
 
     def mode(self):
+        device = self.usb()
+        if device is not None and device.product == "2717" and self.stream_active():
+            return "live"  # The USB ID is available without sending PTP.
         device = self.check_power_saving()
+        return self.read_mode(device)
+
+    def read_mode(self, device=None, *, allow_ptp=True):
+        """Observe the mode without applying settings to a new USB enumeration."""
+        device = self.usb() if device is None else device
+        if device is None:
+            return "unavailable (USB absent)"
         if device.product == "2717":
             return "live"
+        if not allow_ptp:
+            return f"unknown (USB 05ca:{device.product})"
         mode = int(self.get("other/5013"), 10)
         return next((name for name, value in MODE.items() if mode == value),
                     "asleep" if mode == 0 else f"unknown ({mode})")
@@ -195,12 +316,29 @@ class Ptp:
         for path, value in (("other/d80e", 0), ("other/d837", 1)):
             try:
                 self.set(path, value)
+            except UvcReleaseError:
+                raise
             except RuntimeError as exc:
                 log(str(exc))
         self.wait(lambda: self.get("other/5013") not in {"", "0"},
                   5, "THETA did not wake")
 
+    def wait_for_live_interface(self, device):
+        if device is None or device.product != "2717":
+            return
+        if self.stream_active():
+            raise UvcReleaseError("THETA UVC helper is active; mode change refused")
+        deadline = self.monotonic() + 3
+        while self.usb() == device:
+            if self.interface_released(device) and self.usb() == device:
+                return
+            if self.monotonic() >= deadline:
+                raise UvcReleaseError("THETA USB interface 3 did not release; mode change refused")
+            self.sleep(0.5)
+        raise UvcReleaseError("THETA USB device changed while waiting for interface 3 to release")
+
     def change(self, target, log):
+        self.wait_for_live_interface(self.usb())
         current = self.mode()
         log(f"observed mode {current}; requested {target}")
         if current != target:
@@ -230,19 +368,12 @@ class Ptp:
 
     def status(self):
         mode = self.mode()
-
-        def integer(path):
-            try:
-                return int(self.get(path).rstrip("%"), 10)
-            except (RuntimeError, ValueError):
-                return -1
-
-        state = integer("other/d808") if mode != "live" else -1
+        state = self.integer("other/d808") if mode != "live" else -1
+        health = {} if self.stream_active() else self.health()
         return {
             "mode": mode, "capture_state": CAPTURE.get(state, "unavailable"),
-            "recording_seconds_left": integer("other/d80a") if mode == "video" else -1,
-            "battery_percent": integer("status/batterylevel") if mode != "live" else -1,
-            **self.power_settings,
+            "recording_seconds_left": self.integer("other/d80a") if mode == "video" else -1,
+            **health, **self.power_settings,
         }
 
     def still(self, path, profile, log):
