@@ -6,6 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git clone --quiet --branch theta_uvc https://github.com/ricohapi/libuvc-theta.git "$work/libuvc"
 git -C "$work/libuvc" checkout --quiet e4c9786
+"$src/apply-libuvc-patch.sh" "$work/libuvc"
 git clone --quiet https://github.com/ricohapi/libuvc-theta-sample.git "$work/sample"
 git -C "$work/sample" checkout --quiet f8c3caa
 cmake -S "$work/libuvc" -B "$work/build" -DCMAKE_INSTALL_PREFIX="$prefix" \

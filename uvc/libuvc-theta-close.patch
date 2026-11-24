@@ -1,0 +1,16 @@
+diff --git a/src/device.c b/src/device.c
+index beb5c31..d2d7573 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -307,7 +307,10 @@ uvc_error_t uvc_open(
+   libusb_get_device_descriptor(dev->usb_dev, &desc);
+   internal_devh->is_isight = (desc.idVendor == 0x05ac && desc.idProduct == 0x8501);
+ 
+-  if (internal_devh->info->ctrl_if.bEndpointAddress) {
++  /* theta_dump only consumes video frames. Leave the optional THETA X
++   * status interrupt idle so its callback cannot resubmit during close. */
++  if (internal_devh->info->ctrl_if.bEndpointAddress &&
++      !(desc.idVendor == 0x05ca && desc.idProduct == 0x2717)) {
+     internal_devh->status_xfer = libusb_alloc_transfer(0);
+     if (!internal_devh->status_xfer) {
+       ret = UVC_ERROR_NO_MEM;
