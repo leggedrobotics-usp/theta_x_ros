@@ -113,8 +113,10 @@ class Ptp:
             if device is None:
                 raise RuntimeError("THETA X USB device not found")
             try:
+                # gphoto2 may recreate a staging file when overwriting it.
                 result = self.run(["gphoto2", "--port", device.port, *args],
-                                  capture_output=True, text=True, timeout=timeout, check=False)
+                                  capture_output=True, text=True, timeout=timeout, check=False,
+                                  umask=0o027)
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(f"THETA gphoto2 {args[0]} timed out") from exc
             if result.returncode and (not allow_disconnect or self.usb() == device):
@@ -260,7 +262,7 @@ class Ptp:
             if self.get(prop) != resolution:
                 raise RuntimeError(f"THETA did not select {resolution}")
         self.execute("--capture-image-and-download", "--keep", "--filename", str(path),
-                     timeout=self.still_timeout)
+                     "--force-overwrite", timeout=self.still_timeout)
         if jpeg_size(path) != resolution:
             raise RuntimeError(f"THETA JPEG does not match requested size {resolution}")
 
@@ -316,7 +318,8 @@ class Ptp:
         try:
             for destination in (path, verification):
                 self.execute("--folder", current["folder"], "--get-file", str(current["index"]),
-                             "--filename", str(destination), timeout=self.transfer_timeout)
+                             "--filename", str(destination), "--force-overwrite",
+                             timeout=self.transfer_timeout)
             first, second = digest(path), digest(verification)
             if path.stat().st_size == 0 or first != second:
                 raise RuntimeError("internal-video readback mismatch")
