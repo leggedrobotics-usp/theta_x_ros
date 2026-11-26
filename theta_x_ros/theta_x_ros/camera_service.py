@@ -6,17 +6,18 @@ import json
 import math
 import os
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 import time
 
+from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
-from rclpy.qos import DurabilityPolicy, QoSProfile
-from sensor_msgs.msg import Image
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import Float64
 from tf2_ros import StaticTransformBroadcaster
 
@@ -32,6 +33,8 @@ from .session import (
 
 RECORDER_POLL_SECONDS = 1.0
 RECORD_STOP_RETRY_SECONDS = 3.0
+STILL_PREVIEW_WIDTH = int(os.environ.get("CAMERA_STILL_PREVIEW_WIDTH", "1920"))
+STILL_PREVIEW_QUALITY = 85
 
 
 def checkpoint_mounts(directory, mounts):
@@ -52,6 +55,33 @@ def read_mounts():
 def image_message(bgr, header):
     return Image(header=header, height=bgr.shape[0], width=bgr.shape[1],
                  encoding="bgr8", step=bgr.shape[1] * 3, data=array("B", bgr.tobytes()))
+
+
+def reduced_jpeg(data, width, quality=STILL_PREVIEW_QUALITY):
+    """Return JPEG bytes no wider than `width`: the input itself when it already fits,
+    else a reduced copy. The JPEG is decoded at 1/2, 1/4 or 1/8 scale where that still
+    covers `width`, so an 11K still never decodes at full size."""
+    import cv2
+    import numpy as np
+
+    raw = np.frombuffer(data, dtype=np.uint8)
+    smallest = cv2.imdecode(raw, cv2.IMREAD_REDUCED_COLOR_8)
+    if smallest is None:
+        raise ValueError("still is not a decodable JPEG")
+    full_width = smallest.shape[1] * 8
+    if full_width <= width:
+        return bytes(data)
+    flags = {8: cv2.IMREAD_REDUCED_COLOR_8, 4: cv2.IMREAD_REDUCED_COLOR_4,
+             2: cv2.IMREAD_REDUCED_COLOR_2, 1: cv2.IMREAD_COLOR}
+    factor = next(f for f in (8, 4, 2, 1) if full_width // f >= width)
+    bgr = smallest if factor == 8 else cv2.imdecode(raw, flags[factor])
+    if bgr.shape[1] > width:
+        height = max(1, round(bgr.shape[0] * width / bgr.shape[1]))
+        bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise ValueError("reduced still did not encode")
+    return encoded.tobytes()
 
 
 def safe_file(path, writer):
@@ -122,6 +152,13 @@ class CameraService:
         self.preview_end = ("", "")
         self.last_stamp = 0
         self.status_type = msg.Status
+        self.still_frame = child
+        # A reduced copy of each finished still, for a client that cannot read the session
+        # files; stamped with the wall time in the still's file name.
+        self.still_preview_pub = self.create_publisher(
+            CompressedImage, "still/preview",
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE))
         self.status_pub = self.create_publisher(
             msg.Status, "status", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.gate = self.create_publisher(
@@ -151,6 +188,25 @@ class CameraService:
         if self.bag is not None and self.bag.confirmed:
             return self.bag.metadata
         return self.internal_recording
+
+    def publish_still_preview(self, path):
+        """Publish a reduced JPEG of the finished still at `path` on still/preview, in a
+        background thread so the still's reply does not wait for it. A failure is only
+        logged: the still itself is already written and answered."""
+        def run():
+            try:
+                stamp_ns = int(path.name.split("_")[1])
+                data = reduced_jpeg(path.read_bytes(), STILL_PREVIEW_WIDTH)
+                message = CompressedImage()
+                sec, nanosec = divmod(stamp_ns, 1_000_000_000)
+                message.header.stamp = Time(sec=sec, nanosec=nanosec)
+                message.header.frame_id = self.still_frame
+                message.format = "jpeg"
+                message.data = array("B", data)
+                self.still_preview_pub.publish(message)
+            except Exception as exc:
+                self.get_logger().warning(f"still preview of {path.name} not published: {exc}")
+        Thread(target=run, name="still-preview", daemon=True).start()
 
     def publish_mount(self):
         transform = TransformStamped()

@@ -361,6 +361,7 @@ class ThetaCamera(CameraService, Node):
                 raise
             with self.data_lock:
                 metadata.finish(file=image.name)
+        self.publish_still_preview(image)
         return image.name
 
     def prepare_preview(self, request):
