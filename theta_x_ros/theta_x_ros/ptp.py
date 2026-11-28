@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 import errno
 import hashlib
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -43,6 +44,23 @@ ERROR_FLAGS = {
     0x80000000: "board_temperature_error",
 }
 POWER_OFF_BITS = (0x00200000, 0x40000000, 0x80000000)
+# Ricoh's "shootable state" column: the camera powers off, cannot shoot, or can still shoot.
+ERROR_TIERS = {
+    "power_off_flags": POWER_OFF_BITS,
+    "not_shootable_flags": (0x00000001, 0x00000004, 0x00001000, 0x00002000, 0x00400000,
+                            0x00800000, 0x08000000, 0x20000000),
+    "warning_flags": (0x00000008, 0x00000010, 0x00000020, 0x00000040, 0x00000100,
+                      0x00000200, 0x00000400, 0x00000800, 0x00100000),
+}
+# 0x5002 FunctionalMode: 0 when shooting over USB is allowed, 0x8001 when it is not.
+USB_SHOOTING_ALLOWED = 0
+# Seconds between GetStorageIDs/GetStorageInfo reads (gphoto2 --storage-info).
+STORAGE_PERIOD_S = 10.0
+STORAGE_MEDIA = {0x0001: "sd", 0x0002: "internal"}
+STORAGE_UNAVAILABLE = {
+    "storage": "unavailable", "storage_usable": False, "storage_total_bytes": -1,
+    "storage_free_bytes": -1, "remaining_shots": -1, "storage_stamp_ns": 0,
+}
 CHARGING_STATUS = {0: "not charging", 1: "charging", 2: "fully charged"}
 HEALTH_PATHS = ("status/batterylevel", "other/d006", "other/d80c")
 
@@ -55,11 +73,43 @@ def parse_integer(value):
 def health_values(percent=-1, error=-1, charging=-1):
     flags = [flag for mask, flag in ERROR_FLAGS.items() if error >= 0 and error & mask]
     battery_status = "unavailable" if charging == -1 else CHARGING_STATUS.get(charging, "unknown")
+    raised = {bit for bit in ERROR_FLAGS if error >= 0 and error & bit}
+    tiers = {key: [ERROR_FLAGS[bit] for bit in ERROR_FLAGS if bit in raised and bit in bits]
+             for key, bits in ERROR_TIERS.items()}
     return {
         "battery_percent": percent, "error_info": error, "battery_status_code": charging,
         "battery_status": battery_status, "error_flags": flags,
-        "board_temperature_warning": "board_temperature_warning" in flags,
+        "board_temperature_warning": "board_temperature_warning" in flags, **tiers,
     }
+
+
+def parse_storage_info(text):
+    """Pick the camera's storage from `gphoto2 --storage-info` (PTP 0x1004 and 0x1005).
+
+    The storage ID in `basedir=/store_XXXXYYYY` holds the medium (XXXX: 1 SD card, 2 internal
+    memory) and whether it can be used (YYYY: 1 usable, 0 not). The first usable storage wins.
+    """
+    found = []
+    for block in re.split(r"^\[Storage \d+\]\s*$", text, flags=re.M)[1:]:
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        match = re.fullmatch(r"/store_([0-9A-Fa-f]{8})", fields.get("basedir", "").strip())
+        if not match:
+            continue
+        ident = int(match[1], 16)
+        try:
+            total = int(fields["totalcapacity"].split()[0]) * 1024
+            free = int(fields["free"].split()[0]) * 1024
+            shots = int(fields["freeimages"].strip())
+        except (KeyError, IndexError, ValueError):
+            total = free = shots = -1
+        found.append({
+            "storage": STORAGE_MEDIA.get(ident >> 16, "unknown"),
+            "storage_usable": bool(ident & 0xFFFF), "storage_total_bytes": total,
+            "storage_free_bytes": free, "remaining_shots": shots,
+        })
+    if not found:
+        return None
+    return next((entry for entry in found if entry["storage_usable"]), found[0])
 
 
 def power_off_flags(error):
@@ -184,6 +234,9 @@ class Ptp:
         self.report_power_settings = None
         self.power_device = None
         self.power_settings = {}
+        self.storage = dict(STORAGE_UNAVAILABLE)
+        self.storage_read_at = -math.inf
+        self.functional_mode = -1
 
     def execute(self, *args, timeout=5, allow_disconnect=False):
         with self.io_lock:
@@ -237,6 +290,56 @@ class Ptp:
             percent, error, charging = (self.integer(path) for path in HEALTH_PATHS)
         return health_values(percent, error, charging)
 
+    def integers(self, paths):
+        """Read several integer properties in one gphoto2 call, -1 for any it cannot read."""
+        args = [part for path in paths for part in ("--get-config", "/main/" + path)]
+        try:
+            values = list(map(parse_integer, self.current_values(self.execute(*args))))
+            if len(values) != len(paths):
+                raise ValueError("missing property values")
+        except UvcReleaseError:
+            raise
+        except (RuntimeError, ValueError):
+            values = [self.integer(path) for path in paths]
+        return dict(zip(paths, values))
+
+    def storage_info(self):
+        try:
+            text = self.execute("--storage-info")
+        except UvcReleaseError:
+            raise
+        except RuntimeError:
+            return dict(STORAGE_UNAVAILABLE)
+        storage = parse_storage_info(text)
+        if storage is None:
+            return dict(STORAGE_UNAVAILABLE)
+        return {**storage, "storage_stamp_ns": time.time_ns()}
+
+    def usb_status(self, mode):
+        """USB shooting permission, video times in video mode, and storage at most every 10 s."""
+        video = mode == "video"
+        paths = ["other/5002", *(("other/d809", "other/d80d") if video else ())]
+        values = self.integers(paths)
+        self.functional_mode = values["other/5002"]
+        if self.monotonic() - self.storage_read_at >= STORAGE_PERIOD_S:
+            self.storage = self.storage_info()
+            self.storage_read_at = self.monotonic()
+        return {
+            "functional_mode": self.functional_mode,
+            "usb_shooting_allowed": self.functional_mode == USB_SHOOTING_ALLOWED,
+            "recording_elapsed_seconds": values.get("other/d809", -1),
+            "remaining_video_seconds": values.get("other/d80d", -1),
+            **self.storage,
+        }
+
+    def unread_usb_status(self):
+        """The last values while the UVC stream runs, when no PTP command may be sent."""
+        return {
+            "functional_mode": self.functional_mode,
+            "usb_shooting_allowed": self.functional_mode == USB_SHOOTING_ALLOWED,
+            "recording_elapsed_seconds": -1, "remaining_video_seconds": -1, **self.storage,
+        }
+
     def set(self, path, value, **kwargs):
         self.execute("--set-config", f"/main/{path}={value}", **kwargs)
 
@@ -275,6 +378,8 @@ class Ptp:
     def configure_power_saving(self, device):
         self.power_device = None
         self.power_settings = {}
+        # A new USB enumeration may be another card or camera state: read storage again.
+        self.storage_read_at = -math.inf
         try:
             self.set("other/d803", 0)
             settings = {
@@ -369,11 +474,13 @@ class Ptp:
     def status(self):
         mode = self.mode()
         state = self.integer("other/d808") if mode != "live" else -1
-        health = {} if self.stream_active() else self.health()
+        streaming = self.stream_active()
+        health = {} if streaming else self.health()
+        usb = self.unread_usb_status() if streaming else self.usb_status(mode)
         return {
             "mode": mode, "capture_state": CAPTURE.get(state, "unavailable"),
             "recording_seconds_left": self.integer("other/d80a") if mode == "video" else -1,
-            **health, **self.power_settings,
+            **health, **usb, **self.power_settings,
         }
 
     def still(self, path, profile, log):

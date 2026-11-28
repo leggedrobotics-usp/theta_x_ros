@@ -21,7 +21,9 @@ from .camera_service import CameraService, RecordingStopped, image_message, safe
 from .linux_support import device_lock, kernel_clock
 from .live import Live
 from .policy import MAX_LEASE_SECONDS, Refused, Request
-from .ptp import PowerSavingRefused, Ptp, UvcReleaseError, health_values, power_off_flags
+from .ptp import (
+    STORAGE_UNAVAILABLE, PowerSavingRefused, Ptp, UvcReleaseError, health_values, power_off_flags,
+)
 from .session import write_json
 
 
@@ -36,6 +38,11 @@ UNAVAILABLE_PTP_STATUS = {
     "recording_seconds_left": -1,
     "sleep_delay_seconds": -1,
     "auto_power_off_delay_seconds": -1,
+    "functional_mode": -1,
+    "usb_shooting_allowed": False,
+    "recording_elapsed_seconds": -1,
+    "remaining_video_seconds": -1,
+    **STORAGE_UNAVAILABLE,
 }
 
 
